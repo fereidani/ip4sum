@@ -68,6 +68,23 @@ static inline uint64_t ip4sum_bswap64(uint64_t value) {
 #endif
 
 /*
+ * Reduce a 64-bit native-order accumulator to a 16-bit one's-complement
+ * sum, still in native byte order.
+ *
+ * Three reduction steps are exact for any sum < 2^48, which holds for up
+ * to 262,144 bytes (256 KiB) of input.  Above that the last step can drop
+ * a carry (for example 0x1FFFF reduces to 0 instead of 1); this is the
+ * documented limitation of the library, accepted to keep the fold short
+ * for IPv4-sized inputs.
+ */
+static inline uint16_t fold_ne(uint64_t sum) {
+    sum = (sum >> 32) + (sum & 0xffffffffu);
+    sum = (sum >> 16) + (sum & 0xffffu);
+    sum += sum >> 16;
+    return (uint16_t)sum;
+}
+
+/*
  * Fold a 64-bit native-order accumulator into a 16-bit one's-complement
  * checksum in network byte order.
  *
@@ -77,10 +94,7 @@ static inline uint64_t ip4sum_bswap64(uint64_t value) {
  * cost of one swap_bytes at the end.
  */
 static inline uint16_t fold(uint64_t sum) {
-    sum = (sum >> 32) + (sum & 0xffffffffu);
-    sum = (sum >> 16) + (sum & 0xffffu);
-    sum += sum >> 16;
-    uint16_t result = ~(uint16_t)sum;
+    uint16_t result = (uint16_t)~fold_ne(sum);
 
 #if IP4SUM_LITTLE_ENDIAN
     return IP4SUM_BSWAP16(result);
@@ -92,13 +106,15 @@ static inline uint16_t fold(uint64_t sum) {
 /*
  * Accumulate the Internet checksum of data into c->acc.
  *
- * Processes data in 32-bit chunks, adding each to the running
- * accumulator in native byte order.
+ * Processes data in 32-bit chunks, adding each to a partial sum in native
+ * byte order.  The data is summed as if it started on a 16-bit word
+ * boundary; the partial sum is corrected below when it did not.
  */
 void ip4sum_checksum_update(ip4sum_checksum *c, const unsigned char *data,
                             size_t len) {
-    uint64_t ac = c->acc;
+    uint64_t ac = 0;
     const unsigned char *ptr = data;
+    const int len_is_odd = (int)(len & 1u);
 
     while (len >= 4) {
         ac += *(uint32_t *)ptr;
@@ -111,10 +127,27 @@ void ip4sum_checksum_update(ip4sum_checksum *c, const unsigned char *data,
         len -= 2;
     }
     if (len > 0) {
+        /* The last byte is the first (in memory order) byte of a 16-bit
+         * word padded with zero: the low half on little-endian targets,
+         * the high half on big-endian ones. */
+#if IP4SUM_LITTLE_ENDIAN
         ac += ptr[0];
+#else
+        ac += (uint64_t)ptr[0] << 8;
+#endif
     }
 
-    c->acc = ac;
+    if (c->odd) {
+        /* This slice starts in the middle of a 16-bit word, so every one
+         * of its bytes sits in the other half of its word compared to what
+         * the loop above assumed.  Swapping the bytes of a one's-complement
+         * sum equals the sum of the byte-swapped words (RFC 1071, section
+         * 2(B)), so one swap of the reduced sum corrects the whole slice. */
+        ac = IP4SUM_BSWAP16(fold_ne(ac));
+    }
+
+    c->acc += ac;
+    c->odd ^= len_is_odd;
 }
 
 uint16_t ip4sum_checksum_finalize(ip4sum_checksum c) {

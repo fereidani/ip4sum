@@ -9,19 +9,20 @@
 /* -- Reference checksum computed byte-by-byte in network order -- */
 
 static uint16_t reference_checksum(const unsigned char *data, size_t len) {
-    uint32_t sum = 0;
+    /* 64-bit so that the large-input tests cannot overflow the reference. */
+    uint64_t sum = 0;
     size_t i = 0;
     while (i + 1 < len) {
-        sum += ((uint32_t)data[i] << 8) | (uint32_t)data[i + 1];
+        sum += ((uint64_t)data[i] << 8) | (uint64_t)data[i + 1];
         i += 2;
     }
     if (i < len) {
-        sum += (uint32_t)data[i] << 8;
+        sum += (uint64_t)data[i] << 8;
     }
     while (sum >> 16) {
         sum = (sum >> 16) + (sum & 0xffffu);
     }
-    return ~(uint16_t)sum;
+    return (uint16_t)~sum;
 }
 
 /* -- Helpers -- */
@@ -299,6 +300,158 @@ static void test_tcp_checksum_incremental(void) {
 }
 
 /* ========================================================================= */
+/* Regression: odd trailing byte (wrong on big-endian targets)               */
+/*                                                                           */
+/* Literal expected values, so they do not depend on the reference.  The bug */
+/* only showed on big-endian targets; build and run the tests there too.     */
+/* ========================================================================= */
+
+static void test_odd_length_known_values(void) {
+    /* 0x1234 + 0x5600 = 0x6834, ~0x6834 = 0x97CB */
+    const unsigned char a[] = {0x12, 0x34, 0x56};
+    assert(ip4sum_checksum_oneshot(a, sizeof(a)) == 0x97CB);
+    /* 0xAB00, ~0xAB00 = 0x54FF */
+    const unsigned char b[] = {0xAB};
+    assert(ip4sum_checksum_oneshot(b, sizeof(b)) == 0x54FF);
+    /* 0x1234 + 0x5678 + 0x9A00 = 0x102AC -> 0x02AD, ~0x02AD = 0xFD52 */
+    const unsigned char d[] = {0x12, 0x34, 0x56, 0x78, 0x9A};
+    assert(ip4sum_checksum_oneshot(d, sizeof(d)) == 0xFD52);
+    /* 0x0102 + 0x0304 + 0x0506 + 0x0700 = 0x100C, ~0x100C = 0xEFF3 */
+    const unsigned char e[] = {1, 2, 3, 4, 5, 6, 7};
+    assert(ip4sum_checksum_oneshot(e, sizeof(e)) == 0xEFF3);
+}
+
+/* ========================================================================= */
+/* Regression: odd-length chunks in incremental updates                      */
+/* ========================================================================= */
+
+/* Feed data split at cut points a <= b and return the checksum. */
+static uint16_t checksum_split(const unsigned char *data, size_t len,
+                               size_t a, size_t b) {
+    ip4sum_checksum c = ip4sum_checksum_new();
+    ip4sum_checksum_update(&c, data, a);
+    ip4sum_checksum_update(&c, data + a, b - a);
+    ip4sum_checksum_update(&c, data + b, len - b);
+    return ip4sum_checksum_finalize(c);
+}
+
+/* Feed data in chunks of step bytes and return the checksum. */
+static uint16_t checksum_chunked(const unsigned char *data, size_t len,
+                                 size_t step) {
+    ip4sum_checksum c = ip4sum_checksum_new();
+    for (size_t i = 0; i < len; i += step) {
+        size_t n = len - i < step ? len - i : step;
+        ip4sum_checksum_update(&c, data + i, n);
+    }
+    return ip4sum_checksum_finalize(c);
+}
+
+static void test_incremental_odd_chunk_known_value(void) {
+    /* Stream 01 02 03: 0x0102 + 0x0300 = 0x0402, ~0x0402 = 0xFBFD */
+    const unsigned char one[] = {1}, two_three[] = {2, 3};
+    ip4sum_checksum c = ip4sum_checksum_new();
+    ip4sum_checksum_update(&c, one, 1);
+    ip4sum_checksum_update(&c, two_three, 2);
+    assert(ip4sum_checksum_finalize(c) == 0xFBFD);
+
+    /* 0x0102 + 0x0304 + 0x0506 + 0x0708 = 0x1014, ~0x1014 = 0xEFEB */
+    const unsigned char head[] = {1, 2, 3}, tail[] = {4, 5, 6, 7, 8};
+    c = ip4sum_checksum_new();
+    ip4sum_checksum_update(&c, head, 3);
+    ip4sum_checksum_update(&c, tail, 5);
+    assert(ip4sum_checksum_finalize(c) == 0xEFEB);
+}
+
+static void test_incremental_every_split_point(void) {
+    /* 201 bytes puts short and long chunks on both sides of a cut. */
+    unsigned char buf[201];
+    fill_deterministic(buf, sizeof(buf), 0x11);
+    uint16_t want = reference_checksum(buf, sizeof(buf));
+    assert(ip4sum_checksum_oneshot(buf, sizeof(buf)) == want);
+    for (size_t cut = 0; cut <= sizeof(buf); cut++) {
+        assert(checksum_split(buf, sizeof(buf), cut, cut) == want);
+    }
+}
+
+static void test_incremental_every_pair_of_split_points(void) {
+    unsigned char buf[41];
+    fill_deterministic(buf, sizeof(buf), 0xC3);
+    uint16_t want = reference_checksum(buf, sizeof(buf));
+    for (size_t a = 0; a <= sizeof(buf); a++) {
+        for (size_t b = a; b <= sizeof(buf); b++) {
+            assert(checksum_split(buf, sizeof(buf), a, b) == want);
+        }
+    }
+}
+
+static void test_incremental_odd_chunk_sizes(void) {
+    unsigned char buf[1501];
+    fill_deterministic(buf, sizeof(buf), 0x05);
+    uint16_t want = reference_checksum(buf, sizeof(buf));
+    const size_t steps[] = {1, 3, 5, 7, 63, 65, 127, 129, 333};
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        assert(checksum_chunked(buf, sizeof(buf), steps[i]) == want);
+    }
+}
+
+static void test_incremental_all_ones_odd_split(void) {
+    /* Sums that reduce to 0xFFFF must survive the swap at an odd offset. */
+    unsigned char buf[64];
+    memset(buf, 0xFF, sizeof(buf));
+    for (size_t cut = 0; cut <= sizeof(buf); cut++) {
+        assert(checksum_split(buf, sizeof(buf), cut, cut) == 0);
+    }
+}
+
+static void test_reset_clears_odd_offset(void) {
+    const unsigned char data[] = {0x45, 0x00, 0x00, 0x30, 0x12};
+    const unsigned char junk[] = {0xAA, 0xBB, 0xCC};
+    ip4sum_checksum c = ip4sum_checksum_new();
+    ip4sum_checksum_update(&c, junk, sizeof(junk)); /* odd offset */
+    ip4sum_checksum_reset(&c);
+    ip4sum_checksum_update(&c, data, sizeof(data));
+    assert(ip4sum_checksum_finalize(c)
+           == reference_checksum(data, sizeof(data)));
+}
+
+/* ========================================================================= */
+/* Documented size limit: exact up to 256 KiB of total input                 */
+/* ========================================================================= */
+
+#define IP4SUM_TEST_MAX_LEN 262144u
+
+static unsigned char big[IP4SUM_TEST_MAX_LEN];
+
+static void test_max_ipv4_datagram(void) {
+    /* 12-byte pseudo-header + the largest IPv4 datagram, all 0xFF: the
+     * values that maximise the accumulator. */
+    const size_t len = 12 + 65535;
+    memset(big, 0xFF, sizeof(big));
+    uint16_t want = reference_checksum(big, len);
+    assert(ip4sum_checksum_oneshot(big, len) == want);
+    /* 21 bytes after the pseudo-header: the rest starts at an odd offset */
+    assert(checksum_split(big, len, 12, 33) == want);
+}
+
+static void test_documented_limit_is_exact(void) {
+    memset(big, 0xFF, sizeof(big));
+    assert(ip4sum_checksum_oneshot(big, sizeof(big)) == 0);
+    assert(ip4sum_checksum_oneshot(big, sizeof(big) - 1) == 0x00FF);
+    /* Odd-sized chunks, so most updates start mid-word. */
+    assert(checksum_chunked(big, sizeof(big), 1) == 0);
+    assert(checksum_chunked(big, sizeof(big), 1499) == 0);
+    assert(checksum_chunked(big, sizeof(big), 65535) == 0);
+
+    /* A non-uniform buffer of the same size. */
+    for (size_t i = 0; i < sizeof(big); i++) {
+        big[i] ^= (unsigned char)((i * 37u) & 0xFFu);
+    }
+    uint16_t want = reference_checksum(big, sizeof(big));
+    assert(ip4sum_checksum_oneshot(big, sizeof(big)) == want);
+    assert(checksum_chunked(big, sizeof(big), 777) == want);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -343,6 +496,21 @@ int main(void) {
 
     /* tcp pseudo-header */
     test_tcp_checksum_incremental();       pass++;
+
+    /* regression: odd trailing byte */
+    test_odd_length_known_values();        pass++;
+
+    /* regression: odd-length chunks */
+    test_incremental_odd_chunk_known_value(); pass++;
+    test_incremental_every_split_point();  pass++;
+    test_incremental_every_pair_of_split_points(); pass++;
+    test_incremental_odd_chunk_sizes();    pass++;
+    test_incremental_all_ones_odd_split(); pass++;
+    test_reset_clears_odd_offset();        pass++;
+
+    /* documented size limit */
+    test_max_ipv4_datagram();              pass++;
+    test_documented_limit_is_exact();      pass++;
 
     printf("All %d tests passed.\n", pass);
     return 0;

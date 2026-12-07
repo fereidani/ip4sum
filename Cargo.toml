@@ -1,6 +1,6 @@
 [package]
 name = "ip4sum"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Highly optimized IPv4 checksum calculation, no-std compatible"
 license = "MIT"

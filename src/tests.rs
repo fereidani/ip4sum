@@ -7,15 +7,16 @@ use crate::{Checksum, checksum};
 // -- Helper: reference checksum computed byte-by-byte in network order --
 
 fn reference_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
+    // u64 so that the large-input tests cannot overflow the reference.
+    let mut sum: u64 = 0;
     let mut i = 0;
     while i + 1 < data.len() {
-        let word = ((data[i] as u32) << 8) | (data[i + 1] as u32);
-        sum = sum.wrapping_add(word);
+        let word = ((data[i] as u64) << 8) | (data[i + 1] as u64);
+        sum += word;
         i += 2;
     }
     if i < data.len() {
-        sum = sum.wrapping_add((data[i] as u32) << 8);
+        sum += (data[i] as u64) << 8;
     }
     while (sum >> 16) != 0 {
         sum = (sum >> 16) + (sum & 0xffff);
@@ -312,4 +313,200 @@ fn test_odd_length_large() {
         *b = (i as u8).wrapping_mul(13);
     }
     assert_eq!(checksum(&buf), reference_checksum(&buf));
+}
+
+// =========================================================================
+// Regression: odd trailing byte (wrong on big-endian targets)
+//
+// These use literal expected values so they do not depend on the reference
+// implementation. The bug only showed on big-endian targets; run them there
+// with e.g. `cargo +nightly miri test --target s390x-unknown-linux-gnu`.
+// =========================================================================
+
+#[test]
+fn test_odd_length_known_values() {
+    // 0x1234 + 0x5600 = 0x6834, !0x6834 = 0x97CB
+    assert_eq!(checksum(&[0x12, 0x34, 0x56]), 0x97CB);
+    // 0xAB00, !0xAB00 = 0x54FF
+    assert_eq!(checksum(&[0xAB]), 0x54FF);
+    // 0x1234 + 0x5678 + 0x9A00 = 0x102AC -> 0x02AD, !0x02AD = 0xFD52
+    assert_eq!(checksum(&[0x12, 0x34, 0x56, 0x78, 0x9A]), 0xFD52);
+    // 0x0102 + 0x0304 + 0x0506 + 0x0700 = 0x100C, !0x100C = 0xEFF3
+    assert_eq!(checksum(&[1, 2, 3, 4, 5, 6, 7]), 0xEFF3);
+}
+
+// =========================================================================
+// Regression: odd-length chunks in incremental updates
+// =========================================================================
+
+/// Feed `data` split at the given cut points and return the checksum.
+fn checksum_split(data: &[u8], cuts: &[usize]) -> u16 {
+    let mut hasher = Checksum::new();
+    let mut start = 0;
+    for &cut in cuts {
+        hasher.update(&data[start..cut]);
+        start = cut;
+    }
+    hasher.update(&data[start..]);
+    hasher.finalize()
+}
+
+fn patterned<const N: usize>(mul: u8, add: u8) -> [u8; N] {
+    let mut buf = [0u8; N];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(mul).wrapping_add(add);
+    }
+    buf
+}
+
+#[test]
+fn test_incremental_odd_chunk_known_value() {
+    // Stream 01 02 03: 0x0102 + 0x0300 = 0x0402, !0x0402 = 0xFBFD
+    let mut hasher = Checksum::new();
+    hasher.update(&[1]);
+    hasher.update(&[2, 3]);
+    assert_eq!(hasher.finalize(), 0xFBFD);
+
+    let mut hasher = Checksum::new();
+    hasher.update(&[1, 2, 3]);
+    hasher.update(&[4, 5, 6, 7, 8]);
+    // 0x0102 + 0x0304 + 0x0506 + 0x0708 = 0x1014, !0x1014 = 0xEFEB
+    assert_eq!(hasher.finalize(), 0xEFEB);
+}
+
+#[test]
+fn test_incremental_every_split_point() {
+    // 201 bytes crosses the 4, 64 and 128 byte tiers on both sides of a cut.
+    let buf: [u8; 201] = patterned(31, 0x11);
+    let want = reference_checksum(&buf);
+    assert_eq!(checksum(&buf), want);
+    for cut in 0..=buf.len() {
+        assert_eq!(checksum_split(&buf, &[cut]), want, "cut={cut}");
+    }
+}
+
+#[test]
+fn test_incremental_every_pair_of_split_points() {
+    let buf: [u8; 41] = patterned(73, 0xC3);
+    let want = reference_checksum(&buf);
+    for a in 0..=buf.len() {
+        for b in a..=buf.len() {
+            assert_eq!(checksum_split(&buf, &[a, b]), want, "cuts={a},{b}");
+        }
+    }
+}
+
+#[test]
+fn test_incremental_byte_at_a_time() {
+    let buf: [u8; 133] = patterned(167, 0x7F);
+    let mut hasher = Checksum::new();
+    for b in &buf {
+        hasher.update(core::slice::from_ref(b));
+    }
+    assert_eq!(hasher.finalize(), reference_checksum(&buf));
+}
+
+#[test]
+fn test_incremental_odd_chunk_sizes() {
+    let buf: [u8; 1501] = patterned(13, 0x05);
+    let want = reference_checksum(&buf);
+    for &step in &[1usize, 3, 5, 7, 63, 65, 127, 129, 333] {
+        let mut hasher = Checksum::new();
+        for chunk in buf.chunks(step) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), want, "step={step}");
+    }
+}
+
+#[test]
+fn test_incremental_empty_update_keeps_alignment() {
+    let buf: [u8; 9] = patterned(29, 0xE1);
+    let mut hasher = Checksum::new();
+    hasher.update(&[]);
+    hasher.update(&buf[..3]);
+    hasher.update(&[]);
+    hasher.update(&buf[3..]);
+    hasher.update(&[]);
+    assert_eq!(hasher.finalize(), reference_checksum(&buf));
+}
+
+#[test]
+fn test_incremental_all_ones_odd_split() {
+    // Sums that reduce to 0xFFFF must survive the swap at an odd offset.
+    let buf = [0xFFu8; 64];
+    for cut in 0..=buf.len() {
+        assert_eq!(checksum_split(&buf, &[cut]), 0, "cut={cut}");
+    }
+}
+
+#[test]
+fn test_reset_clears_odd_offset() {
+    let data = [0x45u8, 0x00, 0x00, 0x30, 0x12];
+    let mut hasher = Checksum::new();
+    hasher.update(&[0xAA, 0xBB, 0xCC]); // leaves the stream at an odd offset
+    hasher.reset();
+    hasher.update(&data);
+    assert_eq!(hasher.finalize(), reference_checksum(&data));
+}
+
+#[test]
+fn test_clone_keeps_odd_offset() {
+    let buf: [u8; 11] = patterned(91, 0x3D);
+    let mut hasher = Checksum::new();
+    hasher.update(&buf[..5]);
+    let mut copy = hasher.clone();
+    copy.update(&buf[5..]);
+    assert_eq!(copy.finalize(), reference_checksum(&buf));
+}
+
+// =========================================================================
+// Documented size limit: exact up to 256 KiB of total input
+// =========================================================================
+
+/// Largest total input for which the checksum is documented to be exact.
+const MAX_LEN: usize = 262_144;
+
+/// All-0xFF data maximises the accumulator, the worst case for the fold.
+static ONES: [u8; MAX_LEN] = [0xFF; MAX_LEN];
+
+#[test]
+fn test_max_ipv4_datagram() {
+    // 12-byte pseudo-header + the largest IPv4 datagram.
+    let data = &ONES[..12 + 65_535];
+    assert_eq!(checksum(data), reference_checksum(data));
+
+    let mut hasher = Checksum::new();
+    hasher.update(&data[..12]);
+    hasher.update(&data[12..33]); // 21 bytes: later chunks start at an odd offset
+    hasher.update(&data[33..]);
+    assert_eq!(hasher.finalize(), reference_checksum(data));
+}
+
+#[test]
+fn test_documented_limit_is_exact() {
+    assert_eq!(checksum(&ONES), 0);
+    assert_eq!(checksum(&ONES[..MAX_LEN - 1]), 0x00FF);
+
+    // Same bytes fed in odd-sized chunks, so most updates start mid-word.
+    for &step in &[1usize, 1499, 65_535] {
+        let mut hasher = Checksum::new();
+        for chunk in ONES.chunks(step) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), 0, "step={step}");
+    }
+
+    // A non-uniform buffer of the same size.
+    let mut buf = ONES.to_vec();
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b ^= (i as u8).wrapping_mul(37);
+    }
+    let want = reference_checksum(&buf);
+    assert_eq!(checksum(&buf), want);
+    let mut hasher = Checksum::new();
+    for chunk in buf.chunks(777) {
+        hasher.update(chunk);
+    }
+    assert_eq!(hasher.finalize(), want);
 }

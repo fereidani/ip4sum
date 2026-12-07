@@ -50,6 +50,13 @@
 //! hasher.update(&[0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02]);
 //! let csum = hasher.finalize();
 //! ```
+//!
+//! # Limitations
+//!
+//! This crate targets IPv4-sized inputs. A checksum is exact for up to
+//! 262,144 bytes (256 KiB) of total input, four times the largest IPv4
+//! datagram; larger inputs may produce a wrong result. See [`Checksum`] for
+//! details.
 
 #![no_std]
 
@@ -64,6 +71,9 @@ pub use checksum::Checksum;
 /// before calling this function.
 ///
 /// For incremental computation, use [`Checksum`] instead.
+///
+/// The result is exact for inputs of up to 262,144 bytes (256 KiB); see
+/// the [limitations](Checksum#limitations).
 #[inline]
 pub fn checksum(data: &[u8]) -> u16 {
     let mut hasher = Checksum::new();

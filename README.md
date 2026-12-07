@@ -78,6 +78,14 @@ An incremental checksum calculator.
 | `finalize(self) -> u16`          | Consume the calculator and return the 16-bit checksum        |
 | `reset(&mut self)`               | Reset the calculator to its initial state                    |
 
+Data may be split between `update` calls at any byte boundary, including odd ones. The result is the same as feeding the concatenated bytes in one call.
+
+## Limitations
+
+ip4sum is built for IPv4-sized inputs. A checksum is exact as long as no more than **262,144 bytes (256 KiB)** are fed to one `Checksum` (or one `ip4sum_checksum` in C) between `new`/`reset` and `finalize`. This is four times the largest possible IPv4 datagram (65,535 bytes).
+
+Past that limit the final fold can drop a carry and return a wrong checksum. For example, 65,537 repetitions of `ff ff ff ff` followed by `00 00 01 00` (262,152 bytes) gives `0xFFFF` instead of `0xFEFF` on a little-endian target. The fold uses three reduction steps, which is all an IPv4-sized sum needs; this is a deliberate trade-off and the calculator does not detect oversized input. If you need to checksum larger buffers (IPv6 jumbograms, files, a calculator reused across many packets without `reset`), use a different crate.
+
 ## Performance
 
 Benchmarks run on Linux x86_64 with Rust 1.94 (`-C opt-level=3 -C lto=fat -C codegen-units=1`).
@@ -128,7 +136,9 @@ cd c && gcc -O2 checksum.c test_checksum.c -o test_checksum && ./test_checksum
 
 ## Why It's Fast
 
-The key insight is simplicity. The accumulator is a 64-bit integer, and we add 32-bit words to it using plain `wrapping_add` with zero carry tracking. Since a u64 accumulator overflows after ~4 billion additions (~16 GB of data), no realistic packet comes close to the limit. Carry folding is deferred to a single cheap step at the end.
+The key insight is simplicity. The accumulator is a 64-bit integer, and we add 32-bit words to it using plain `wrapping_add` with zero carry tracking. A u64 accumulator cannot overflow on any IPv4-sized input, so carry folding is deferred to a single cheap step at the end. That step is sized for IPv4 as well: it is exact for up to 256 KiB of input (see [Limitations](#limitations)).
+
+Odd chunk boundaries cost one flag. `Checksum` remembers whether an odd number of bytes has been fed so far; a chunk that starts in the middle of a 16-bit word is summed like any other, and its reduced sum is byte-swapped once before it is added.
 
 In contrast, `internet-checksum` (Fuchsia/Google) introduces per-addition overhead:
 
@@ -138,7 +148,7 @@ In contrast, `internet-checksum` (Fuchsia/Google) introduces per-addition overhe
 - Macro-based loop unrolling with `try_into().unwrap()` in the expansion
 - Multi-function normalize chain (`normalize` -> `normalize_64` -> `adc_u32` -> `adc_u16`)
 
-None of these "optimizations" help for any input under 16 GB. The compiler generates tighter code from a simple `wrapping_add` loop than from manual carry management.
+None of this carry management helps for IPv4-sized inputs. The compiler generates tighter code from a simple `wrapping_add` loop than from manual carry management.
 
 ## Testing
 
@@ -148,6 +158,9 @@ cargo test
 
 # C tests
 cd c && gcc -Wall -Wextra -Werror -pedantic -std=c99 -O2 checksum.c test_checksum.c -o test_checksum && ./test_checksum
+
+# Rust tests on a big-endian target (interpreted, slow)
+cargo +nightly miri test --target s390x-unknown-linux-gnu
 ```
 
 ## Contributing
